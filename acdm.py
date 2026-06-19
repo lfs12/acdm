@@ -25,7 +25,7 @@ NUM_SECTORS = 16           # Sectores por anillo (22.5° cada uno)
 SYNC_PATTERN = [1] * 8 + [0] * 8   # 8 negros + 8 blancos
 COMPRESSION_THRESHOLD = 100
 MAX_DECODE_SIDE = 5000   # Códigos largos pueden superar 4000 px
-PROBE_SIDE = 1000        # Imagen reducida solo para localizar el centro
+SYNC_PROBE_SIDE = 800    # Toda la búsqueda de sync se hace a esta resolución
 MIN_SYNC_MATCHES = 15      # Mínimo de sectores correctos en anillo 0
 MAX_TEXT_LEN = 5000        # Límite razonable de entrada
 
@@ -34,7 +34,15 @@ COARSE_RANGE = 20
 COARSE_STEP = 4
 FINE_RANGE = 3
 FINE_STEP = 1
-RADIUS_SEARCH = 12         # ± píxeles alrededor de R0 al evaluar sync
+RADIUS_SEARCH = 8          # ± px al evaluar sync (refinado después)
+# Muestreo vectorizado: 3×3 puntos por sector (suficiente y ~10× más rápido)
+_SAMP_RF = np.array([0.25, 0.55, 0.85], dtype=np.float32)
+_SAMP_AF = np.array([0.18, 0.50, 0.82], dtype=np.float32)
+_SAMP_PER_SECTOR = len(_SAMP_RF) * len(_SAMP_AF)
+_REL_R = np.tile(_SAMP_RF, len(_SAMP_AF))
+_REL_A = np.repeat(_SAMP_AF, len(_SAMP_RF))
+_SYNC_ARR = np.array(SYNC_PATTERN, dtype=np.int8)
+_SECTOR_SPAN = 2.0 * math.pi / NUM_SECTORS
 
 CRC16_TABLE = None
 
@@ -158,19 +166,18 @@ class ACDMGenerator:
 
 
 # ============================================================
-# LECTOR – muestreo por sector, sync coarse-to-fine, umbral adaptativo
+# LECTOR – muestreo NumPy vectorizado, sync en imagen reducida
 # ============================================================
 class ACDMReader:
     @staticmethod
     def to_gray_array(img: Image.Image) -> np.ndarray:
         if img.mode != 'RGB':
             img = img.convert('RGB')
-        arr = np.array(img, dtype=np.float32)
+        arr = np.asarray(img, dtype=np.float32)
         return 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
 
     @staticmethod
     def prepare_image(img: Image.Image) -> tuple:
-        """Normaliza tamaño para lectura; devuelve factor de escala respecto al original."""
         if img.mode != 'RGB':
             img = img.convert('RGB')
         w, h = img.size
@@ -186,231 +193,183 @@ class ACDMReader:
             img = img.resize(
                 (int(w * scale), int(h * scale)), Image.Resampling.LANCZOS
             )
-        gray = ACDMReader.to_gray_array(img)
-        return img, gray, scale
+        return img, ACDMReader.to_gray_array(img), scale
 
     @staticmethod
-    def _probe_gray(gray: np.ndarray) -> tuple:
-        """Versión reducida para búsqueda rápida de centro (pirámide)."""
+    def _downscale_gray(gray: np.ndarray, target_side: int) -> tuple:
         h, w = gray.shape
         side = max(h, w)
-        if side <= PROBE_SIDE:
+        if side <= target_side:
             return gray, 1.0
-        factor = PROBE_SIDE / side
+        factor = target_side / side
         probe = Image.fromarray(gray.astype(np.uint8)).resize(
             (int(w * factor), int(h * factor)), Image.Resampling.BILINEAR
         )
-        return np.array(probe, dtype=np.float32), factor
+        return np.asarray(probe, dtype=np.float32), factor
 
     @staticmethod
-    def sample_sector(gray: np.ndarray, cx: float, cy: float,
-                      r_center: float, sector: int, width: float = W) -> float:
-        """
-        Muestrea la mediana de intensidades dentro del sector del anillo.
-        Mucho más robusto que un único punto.
-        """
+    def sample_ring(gray: np.ndarray, cx: float, cy: float,
+                    r_center: float, ring_w: float) -> np.ndarray:
+        """Mediana por sector (16,) en una sola pasada vectorizada."""
         h, w = gray.shape
-        r_in = r_center - width / 2 + 1.0
-        r_out = r_center + width / 2 - 1.0
-        if r_out <= r_in:
-            r_out = r_in + 1.0
-        a0 = sector * 2 * math.pi / NUM_SECTORS
-        a1 = (sector + 1) * 2 * math.pi / NUM_SECTORS
-        margin = 0.12 * (a1 - a0)
-        vals = []
-        # Convención PIL pieslice: ángulo 0 = este, sentido horario (y hacia abajo)
-        for ri in np.linspace(r_in, r_out, 5):
-            for ang in np.linspace(a0 + margin, a1 - margin, 6):
-                x = int(round(cx + ri * math.cos(ang)))
-                y = int(round(cy + ri * math.sin(ang)))
-                if 0 <= x < w and 0 <= y < h:
-                    vals.append(gray[y, x])
-        return float(np.median(vals)) if vals else 255.0
+        r_in = r_center - ring_w * 0.5 + 1.0
+        dr = max(1.0, ring_w - 2.0)
+        s_ids = np.repeat(np.arange(NUM_SECTORS), _SAMP_PER_SECTOR)
+        radii = r_in + np.tile(_REL_R, NUM_SECTORS) * dr
+        ang = s_ids * _SECTOR_SPAN + np.tile(_REL_A, NUM_SECTORS) * _SECTOR_SPAN
+        xs = np.clip(np.round(cx + radii * np.cos(ang)).astype(np.int32), 0, w - 1)
+        ys = np.clip(np.round(cy + radii * np.sin(ang)).astype(np.int32), 0, h - 1)
+        return np.median(gray[ys, xs].reshape(NUM_SECTORS, _SAMP_PER_SECTOR), axis=1)
 
     @staticmethod
-    def read_ring_bits(gray, cx, cy, r_center, black_level, white_level,
-                       ring_w: float = W) -> list:
-        """bit 1 = negro (intensidad baja), bit 0 = blanco."""
-        thr = (black_level + white_level) / 2.0
-        return [
-            1 if ACDMReader.sample_sector(gray, cx, cy, r_center, s, ring_w) < thr else 0
-            for s in range(NUM_SECTORS)
-        ]
+    def _ring_bits(intensities: np.ndarray, thr: float = None) -> np.ndarray:
+        if thr is None:
+            thr = (float(intensities.min()) + float(intensities.max())) / 2.0
+        return (intensities < thr + 0.5).astype(np.int8)
 
     @staticmethod
-    def sync_correlation_score(bits: list) -> tuple:
-        """
-        Correlación 1D del patrón leído con SYNC_PATTERN:
-        prueba las 16 rotaciones y devuelve (aciertos, rotación).
-        """
-        best_match, best_rot = 0, 0
+    def _sync_score(bits: np.ndarray) -> tuple:
+        best_m, best_rot = 0, 0
         for rot in range(NUM_SECTORS):
-            matches = sum(
-                1 for i in range(NUM_SECTORS)
-                if bits[(i + rot) % NUM_SECTORS] == SYNC_PATTERN[i]
-            )
-            if matches > best_match:
-                best_match, best_rot = matches, rot
-        return best_match, best_rot
+            m = int(np.sum(bits == np.roll(_SYNC_ARR, rot)))
+            if m > best_m:
+                best_m, best_rot = m, rot
+        return best_m, best_rot
 
     @staticmethod
-    def evaluate_center(gray, cx: int, cy: int, cx0: int, cy0: int, r0: float) -> tuple:
-        """
-        Para un centro candidato, barrido de radio alrededor de R0 y
-        correlación con el patrón de sincronización (anillo 0).
-        Desempate: radio más cercano a R0 y centro más cercano al geométrico.
-        """
-        r0_i = int(round(r0))
+    def _ref_ring_hits(gray, cx, cy, sync_r, ring_w, thr=None) -> int:
+        ints = ACDMReader.sample_ring(gray, cx, cy, sync_r + ring_w, ring_w)
+        bits = ACDMReader._ring_bits(ints, thr)
+        return int(np.sum(bits))
+
+    @staticmethod
+    def evaluate_center(gray, cx: int, cy: int, cx0: int, cy0: int,
+                        r0: float) -> tuple:
         w_eff = max(3.0, W * r0 / R0)
-        rad_rng = max(RADIUS_SEARCH, int(w_eff))
-        best = (-1, r0_i, 0)
+        r0_i = int(round(r0))
+        rad_rng = max(RADIUS_SEARCH, int(w_eff * 0.6))
+        best_score, best_r, best_rot, best_m = -1e9, r0_i, 0, 0
         r_lo, r_hi = r0_i - rad_rng, r0_i + rad_rng
+        dist_pen = ((cx - cx0) ** 2 + (cy - cy0) ** 2) * 0.05
         for r in range(r_lo, r_hi + 1, 2):
             if r < w_eff * 0.4:
                 continue
-            intensities = [
-                ACDMReader.sample_sector(gray, cx, cy, r, s, w_eff) for s in range(NUM_SECTORS)
-            ]
-            thr = (min(intensities) + max(intensities)) / 2.0
-            bits = [1 if v < thr else 0 for v in intensities]
-            matches, rot = ACDMReader.sync_correlation_score(bits)
-            dist2 = (cx - cx0) ** 2 + (cy - cy0) ** 2
-            score = matches * 1000 - abs(r - r0) * 5 - dist2 * 0.05
-            if score > best[0]:
-                best = (score, r, rot)
-        # Refinar radio ±1 px alrededor del mejor candidato
-        _, r_best, rot_best = best
-        for r in range(max(r_lo, r_best - 1), min(r_hi, r_best + 1) + 1):
+            m, rot = ACDMReader._sync_score(
+                ACDMReader._ring_bits(ACDMReader.sample_ring(gray, cx, cy, r, w_eff))
+            )
+            score = m * 1000 - abs(r - r0) * 5 - dist_pen
+            if score > best_score:
+                best_score, best_r, best_rot, best_m = score, r, rot, m
+        for r in range(max(r_lo, best_r - 1), min(r_hi, best_r + 1) + 1):
             if r < w_eff * 0.4:
                 continue
-            intensities = [
-                ACDMReader.sample_sector(gray, cx, cy, r, s, w_eff) for s in range(NUM_SECTORS)
-            ]
-            thr = (min(intensities) + max(intensities)) / 2.0
-            bits = [1 if v < thr else 0 for v in intensities]
-            matches, rot = ACDMReader.sync_correlation_score(bits)
-            dist2 = (cx - cx0) ** 2 + (cy - cy0) ** 2
-            score = matches * 1000 - abs(r - r0) * 5 - dist2 * 0.05
-            if score > best[0]:
-                best = (score, r, rot)
-        return best[1], best[2], int(best[0] // 1000)
+            m, rot = ACDMReader._sync_score(
+                ACDMReader._ring_bits(ACDMReader.sample_ring(gray, cx, cy, r, w_eff))
+            )
+            score = m * 1000 - abs(r - r0) * 5 - dist_pen
+            if score > best_score:
+                best_score, best_r, best_rot, best_m = score, r, rot, m
+        return best_r, best_rot, best_m
+
+    @staticmethod
+    def _validate_sync(gray, cx, cy, cx0, cy0, r0, ring_w) -> tuple:
+        sync_r, rot, matches = ACDMReader.evaluate_center(gray, cx, cy, cx0, cy0, r0)
+        if matches < MIN_SYNC_MATCHES - 1:
+            return None
+        if ACDMReader._ref_ring_hits(gray, cx, cy, sync_r, ring_w) < NUM_SECTORS - 1:
+            return None
+        return sync_r, rot, matches
 
     @staticmethod
     def find_center_and_sync(gray, scale: float = 1.0) -> tuple:
         """
-        Búsqueda coarse-to-fine del centro y luego radio/rotación exactos.
-        1) Malla gruesa ±20 px, paso 4
-        2) Malla fina ±3 px, paso 1 alrededor del mejor
-        3) Refinar radio y rotación en el centro final
+        1) Vía rápida: centro geométrico (códigos bien encuadrados).
+        2) Sync en imagen ~800 px (barato) → mapeo a resolución completa.
+        3) Refinado fino ±3 px solo en el candidato ganador.
         """
         h, w = gray.shape
         cx0, cy0 = w // 2, h // 2
-        r0 = R0 * scale
-        w_eff = W * scale
+        r0, ring_w = R0 * scale, W * scale
 
-        # Pirámide: solo en imágenes grandes, localizar centro aproximado
-        if max(h, w) > 1600:
-            probe, pf = ACDMReader._probe_gray(gray)
-            ph, pw = probe.shape
-            pcx0, pcy0 = pw // 2, ph // 2
-            pr0 = R0 * scale * pf
-            hint_x, hint_y = pcx0, pcy0
-            hint_score = -1
-            p_coarse = max(COARSE_RANGE, int(COARSE_RANGE * pf * 3))
-            for dx in range(-p_coarse, p_coarse + 1, COARSE_STEP):
-                for dy in range(-p_coarse, p_coarse + 1, COARSE_STEP):
-                    cx, cy = pcx0 + dx, pcy0 + dy
-                    if cx < 20 or cy < 20 or cx >= pw - 20 or cy >= ph - 20:
-                        continue
-                    _, _, matches = ACDMReader.evaluate_center(
-                        probe, cx, cy, pcx0, pcy0, pr0
-                    )
-                    if matches > hint_score:
-                        hint_score, hint_x, hint_y = matches, cx, cy
-            if hint_score >= MIN_SYNC_MATCHES:
-                start_x, start_y = int(round(hint_x / pf)), int(round(hint_y / pf))
-            else:
-                start_x, start_y = cx0, cy0
-        else:
-            start_x, start_y = cx0, cy0
+        hit = ACDMReader._validate_sync(gray, cx0, cy0, cx0, cy0, r0, ring_w)
+        if hit:
+            sync_r, rot, matches = hit
+            print(f"Centro encontrado: ({cx0}, {cy0}) [rápido]")
+            print(f"Radio sync: {sync_r}, rotación: {rot}, aciertos: {matches}/{NUM_SECTORS}")
+            return cx0, cy0, sync_r, rot, matches
 
-        coarse = max(COARSE_RANGE, int(COARSE_RANGE * max(1.0, scale)))
-        candidates = []
+        probe, pf = ACDMReader._downscale_gray(gray, SYNC_PROBE_SIDE)
+        ph, pw = probe.shape
+        pcx0, pcy0 = pw // 2, ph // 2
+        pr0, pw_eff = r0 * pf, ring_w * pf
+        best = None
 
-        def search_grid(cx_base, cy_base, rng, step):
+        def scan(probe_g, base_x, base_y, rng, step):
+            nonlocal best
             for dx in range(-rng, rng + 1, step):
                 for dy in range(-rng, rng + 1, step):
-                    cx, cy = cx_base + dx, cy_base + dy
-                    margin = max(30, int(r0 + 4 * w_eff))
-                    if cx < margin or cy < margin or cx >= w - margin or cy >= h - margin:
+                    cx, cy = base_x + dx, base_y + dy
+                    if cx < 12 or cy < 12 or cx >= pw - 12 or cy >= ph - 12:
                         continue
-                    sync_r, rot, matches = ACDMReader.evaluate_center(
-                        gray, cx, cy, cx0, cy0, r0
+                    sync_r, rot, m = ACDMReader.evaluate_center(
+                        probe_g, cx, cy, pcx0, pcy0, pr0
                     )
-                    if matches < MIN_SYNC_MATCHES - 1:
+                    if m < MIN_SYNC_MATCHES - 1:
                         continue
-                    dist2 = (cx - cx0) ** 2 + (cy - cy0) ** 2
-                    ref = ACDMReader.read_ring_bits(
-                        gray, cx, cy, sync_r + w_eff, 0, 255, w_eff
-                    )
-                    ref_hits = sum(ref)
-                    candidates.append(
-                        (matches, ref_hits, -dist2, cx, cy, sync_r, rot)
-                    )
+                    rank = (m, -((cx - pcx0) ** 2 + (cy - pcy0) ** 2))
+                    if best is None or rank > best[0]:
+                        best = (rank, cx, cy, sync_r, rot, m)
 
-        search_grid(start_x, start_y, coarse, COARSE_STEP)
-        if start_x != cx0 or start_y != cy0:
-            search_grid(cx0, cy0, coarse, COARSE_STEP)
-        if candidates:
-            _, _, _, bx, by, _, _ = max(
-                candidates, key=lambda c: (c[0], c[1], c[2])
-            )
-            search_grid(bx, by, FINE_RANGE, FINE_STEP)
-
-        if not candidates:
+        scan(probe, pcx0, pcy0, COARSE_RANGE, COARSE_STEP)
+        if best is None:
             raise ValueError(f"Sync failed (0/{NUM_SECTORS})")
+        _, bx, by, _, _, _ = best
+        scan(probe, bx, by, FINE_RANGE, FINE_STEP)
 
-        candidates.sort(key=lambda c: (c[0], c[1], c[2]), reverse=True)
-        best_score, _, _, best_cx, best_cy, sync_radius, rotation = candidates[0]
-        for matches, ref_hits, _, cx, cy, sync_r, rot in candidates:
-            if ref_hits >= NUM_SECTORS - 1:
-                best_cx, best_cy = cx, cy
-                sync_radius, rotation, best_score = sync_r, rot, matches
-                break
-        else:
-            raise ValueError(
-                f"Sync failed (ref {candidates[0][1]}/{NUM_SECTORS})"
-            )
+        _, px, py, psync, prot, pmatch = best
+        cx_f = int(round(px / pf))
+        cy_f = int(round(py / pf))
+        sync_f = psync / pf
 
-        print(f"Centro encontrado: ({best_cx}, {best_cy})")
+        hit = ACDMReader._validate_sync(gray, cx_f, cy_f, cx0, cy0, r0, ring_w)
+        if hit is None:
+            for dx in range(-FINE_RANGE, FINE_RANGE + 1):
+                for dy in range(-FINE_RANGE, FINE_RANGE + 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    hit = ACDMReader._validate_sync(
+                        gray, cx_f + dx, cy_f + dy, cx0, cy0, r0, ring_w
+                    )
+                    if hit:
+                        cx_f += dx
+                        cy_f += dy
+                        break
+                if hit:
+                    break
+
+        if hit is None:
+            ref_h = ACDMReader._ref_ring_hits(gray, cx_f, cy_f, sync_f, ring_w)
+            raise ValueError(f"Sync failed (ref {ref_h}/{NUM_SECTORS})")
+
+        sync_r, rotation, best_score = hit
+        print(f"Centro encontrado: ({cx_f}, {cy_f})")
         print(
-            f"Radio sync: {sync_radius}, rotación: {rotation}, "
+            f"Radio sync: {sync_r}, rotación: {rotation}, "
             f"aciertos: {best_score}/{NUM_SECTORS}"
         )
-
         if best_score < MIN_SYNC_MATCHES:
             raise ValueError(f"Sync failed ({best_score}/{NUM_SECTORS})")
-
-        return best_cx, best_cy, sync_radius, rotation, best_score
+        return cx_f, cy_f, sync_r, rotation, best_score
 
     @staticmethod
     def calibrate_levels(gray, cx, cy, sync_radius, ring_w: float) -> tuple:
-        """Negro desde anillo 1; blanco desde zona exterior al código."""
-        ref_radius = sync_radius + ring_w
-        black_samples = [
-            ACDMReader.sample_sector(gray, cx, cy, ref_radius, s)
-            for s in range(NUM_SECTORS)
-        ]
-        black_level = float(np.median(black_samples))
-
-        # Estimar radio exterior leyendo hasta el borde útil
+        ref_ints = ACDMReader.sample_ring(gray, cx, cy, sync_radius + ring_w, ring_w)
+        black_level = float(np.median(ref_ints))
         max_r = min(cx, cy, gray.shape[1] - cx, gray.shape[0] - cy) - 10
+        rad = min(sync_radius + 10 * ring_w + 30, max_r)
         white_samples = []
-        for extra in (25, 40, 55):
-            rad = min(sync_radius + 12 * ring_w + extra, max_r)
-            if rad <= ref_radius + ring_w:
-                continue
-            for deg in range(0, 360, 20):
+        if rad > sync_radius + 3 * ring_w:
+            for deg in range(0, 360, 45):
                 ang = math.radians(deg)
                 x = int(cx + rad * math.cos(ang))
                 y = int(cy + rad * math.sin(ang))
@@ -419,28 +378,15 @@ class ACDMReader:
         white_level = float(np.median(white_samples)) if white_samples else 240.0
         if white_level <= black_level + 10:
             white_level = black_level + 80.0
-
         print(f"Niveles: negro={black_level:.0f}, blanco={white_level:.0f}")
         return black_level, white_level
 
     @staticmethod
-    def measure_ring_step(gray, cx, cy, sync_radius, black_level, white_level,
-                          ring_w: float) -> float:
-        """Distancia entre anillo 0 y anillo 1 (referencia negra) para escala."""
-        expected = sync_radius + ring_w
-        best_r, best_hits = expected, -1
-        for r in range(int(sync_radius + ring_w * 0.5), int(sync_radius + ring_w * 1.8) + 1):
-            bits = ACDMReader.read_ring_bits(gray, cx, cy, r, black_level, white_level)
-            hits = sum(bits)
-            if hits >= NUM_SECTORS - 1:
-                if best_hits < NUM_SECTORS - 1 or abs(r - expected) < abs(best_r - expected):
-                    best_hits, best_r = hits, r
-            elif hits > best_hits:
-                best_hits, best_r = hits, r
-        step = best_r - sync_radius
-        if step < ring_w * 0.4 or step > ring_w * 2.0:
-            step = ring_w
-        return float(step)
+    def read_ring_bits(gray, cx, cy, r_center, black_level, white_level,
+                       ring_w: float = W) -> list:
+        thr = (black_level + white_level) / 2.0
+        ints = ACDMReader.sample_ring(gray, cx, cy, r_center, ring_w)
+        return ACDMReader._ring_bits(ints, thr).tolist()
 
     @staticmethod
     def align_bits(bits: list, rotation: int) -> list:
@@ -460,9 +406,8 @@ class ACDMReader:
         black_level, white_level = ACDMReader.calibrate_levels(
             gray, cx, cy, sync_r, ring_w
         )
-        ring_step = ACDMReader.measure_ring_step(
-            gray, cx, cy, sync_r, black_level, white_level, ring_w
-        )
+        ring_step = ring_w
+        thr = (black_level + white_level) / 2.0
 
         max_radius = min(cx, cy, gray.shape[1] - cx, gray.shape[0] - cy) - 15
         all_bits = []
@@ -472,11 +417,10 @@ class ACDMReader:
 
         while True:
             r_center = sync_r + ring_k * ring_step
-            if r_center + W / 2 > max_radius:
+            if r_center + ring_w / 2 > max_radius:
                 break
-            raw_bits = ACDMReader.read_ring_bits(
-                gray, cx, cy, r_center, black_level, white_level, ring_w
-            )
+            ints = ACDMReader.sample_ring(gray, cx, cy, r_center, ring_w)
+            raw_bits = ACDMReader._ring_bits(ints, thr).tolist()
             all_bits.extend(ACDMReader.align_bits(raw_bits, rotation))
 
             if data_len is None and len(all_bits) >= 32:
